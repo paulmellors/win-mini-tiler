@@ -1,75 +1,61 @@
-# mini-tiler
+# MiniTiler (`mini_tiler.c`)
 
-A lightweight, single-file C tiling window manager and status bar for Windows with 10 workspaces, dwindle and column layouts, per-workspace focus memory, a rofi-style app launcher, WIC wallpaper support, a Core Audio volume OSD, and a companion plasma screen lock (plasma_lock.c).
+A lightweight, single-file C tiling window manager and status bar for Windows with an INI-driven 3-zone bar, clickable per-drive disk pills, native Rofi-style launcher, Core Audio volume OSD, WIC wallpaper fallback, and screen-lock integration.
 
 ## Features
 
-- 10 workspaces (1-10) with per-workspace active window memory (last_focused) and automatic window adoption.
-- Layouts: alternating dwindle split (default) and equal-column tiling.
-- Top status bar: double-buffered MiniTilerBar showing workspace pills, active window title, CPU usage, RAM usage, clock, volume control, power menu (including Lock Screen), and quit button.
-- Popup volume OSD and Core Audio: 1% snapped volume steps, interactive click/drag slider popup, mouse-wheel support, quick preset menu, and auto-hiding keyboard OSD.
-- Rofi-style launcher: indexes Start Menu .lnk shortcuts plus built-in targets (wt.exe, powershell.exe, cmd.exe, notepad.exe, calc.exe, explorer.exe).
-- Plasma screen lock (plasma_lock.c): standalone Win32 animated plasma screensaver with a password/PIN unlock overlay (convenience/privacy locking, not OS-grade authentication).
-- Wallpaper fallback: native WIC loader for %APPDATA%\Microsoft\Windows\Themes\TranscodedWallpaper when explorer.exe isn't running.
-- Clean restore: strips WS_SYSMENU, WS_MINIMIZEBOX, and WS_MAXIMIZEBOX while tiling, disables DWM transition fades on tracked windows (DWMWA_TRANSITIONS_FORBIDDEN), and restores original styles and visibility on exit.
+- **Tiling & Workspaces**
+  - Dynamic spiral/BSP tiling plus column-stack toggle (`toggle_layout`).
+  - Up to 10 workspaces (`1`–`10`) with per-workspace focus memory, `prev_ws` / `next_ws` cycling, and moving the active window between workspaces.
+  - Strips/restores window title-bar buttons while tiled and restores original window states on exit.
+  - WinEvent hooks for foreground tracking, automatic retiling on window close, and pending-launch adoption.
+- **3-Zone Status Bar**
+  - Configurable `left | center | right` item ordering, height, gap, and `strftime`-style `date_format`.
+  - **Workspaces**: Clickable workspace indicators showing active and occupied states.
+  - **Active Title**: Ellipsized foreground window title.
+  - **Clock**: Live local time updated every second.
+  - **Disk Pills (`disk`)**: Separate clickable per-drive pills (`C:`, `D:`, etc.) showing free GB and used percentage; left-clicking a pill launches `explorer.exe <DRIVE>:\`.
+  - **Network IP (`ip`)**: Active IPv4 address via `GetAdaptersAddresses` (skips loopback, tunnel, and down adapters).
+  - **Battery (`battery` / `bat`)**: Percentage, charging (`+`), or `AC` status via `GetSystemPowerStatus`.
+  - **Uptime (`uptime`)**: System uptime formatted as days/hours/minutes via `GetTickCount64()`.
+  - **CPU & RAM (`cpu`, `ram`)**: Periodic CPU usage (`GetSystemTimes`) and physical memory usage (`GlobalMemoryStatusEx`).
+  - **Volume (`volume`)**: Core Audio endpoint control with a click-toggled popup slider OSD, mouse-wheel 1% steps, and right-click preset menu (`100%`, `75%`, `50%`, `25%`, `Mute`).
+  - **Power & Quit (`power`, `quit`)**: Power menu (`Lock Screen`, `Shutdown`, `Reboot`, `Sign Out`) and clean exit button.
+- **App Launcher & Hotkeys**
+  - Native popup launcher (`Alt+Space` via low-level keyboard hook or configured `launcher` hotkey) indexing `wt.exe`, built-ins, Start Menu `.lnk` shortcuts, and `App Paths` registry entries.
+  - Configurable hotkeys under `[keys]` plus custom `exec:` bindings under `[binds]`, with live reload (`reload`).
+- **Desktop & Lock Companion**
+  - Native WIC wallpaper loader (`TranscodedWallpaper`) shown behind windows when `explorer.exe` isn't running.
+  - Launches `plasma_lock.exe` from the executable directory (or `PATH`) on lock requests.
 
-## Requirements
+## Configuration (`mini_tiler.ini`)
 
-- Windows with MSVC Build Tools (cl.exe and link.exe)
-- Windows SDK libraries: user32.lib, gdi32.lib, dwmapi.lib, shell32.lib, advapi32.lib, ole32.lib, windowscodecs.lib
+Place `mini_tiler.ini` alongside `mini_tiler.exe` (UTF-8 or ANSI). Comments with `#` or `;` are supported.
 
-## Compile
+```ini
+[bar]
+height = 28
+gap = 5
+disk_drives = C, D
+order = workspaces, title, |, clock, |, disk, ip, battery, uptime, cpu, ram, volume, power, quit
+date_format = %a %d %b  %H:%M:%S
 
-Run inside an MSVC Developer Command Prompt (x86 or x64):
+[keys]
+tile = ctrl+alt+t
+quit = ctrl+alt+q
+close_win = alt+shift+q
+launcher = alt+d
+toggle_layout = alt+v
+terminal = alt+enter
+prev_ws = ctrl+left
+next_ws = ctrl+right
+lock = ctrl+l
+reload = ctrl+alt+r
+vol_up = volume_up
+vol_down = volume_down
+vol_mute = volume_mute
+switch_ws_prefix = alt
+move_ws_prefix = alt+shift
 
-cl /O2 /W3 /D_CRT_SECURE_NO_WARNINGS mini_tiler.c /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib dwmapi.lib shell32.lib advapi32.lib ole32.lib windowscodecs.lib
-cl /O2 /W3 /D_CRT_SECURE_NO_WARNINGS plasma_lock.c /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib
-
-Before compiling plasma_lock.c, update UNLOCK_PASSWORD in the source file to your desired PIN or password.
-
-## Run
-
-mini_tiler.exe
-
-- Place plasma_lock.exe in the same folder as mini_tiler.exe (falls back to PATH if not found beside the binary).
-- Single-instance guarded via Global\MiniTilerCSingleInstance.
-- To exit cleanly and restore window styles/visibility, use Ctrl + Alt + Q or click the X button on the top bar.
-
-## Keybindings & Controls
-
-### Workspaces & Windows
-
-| Keys | Action |
-| --- | --- |
-| Alt + 1-9, Alt + 0 | Switch to workspace 1-9, 10 |
-| Alt + Shift + 1-9, Alt + Shift + 0 | Move active window to workspace 1-9, 10 |
-| Ctrl + Left / Ctrl + Right | Cycle previous / next active workspace |
-| Ctrl + Alt + T | Adopt visible windows and re-tile current workspace |
-| Alt + V | Toggle between dwindle and column layouts |
-| Alt + Shift + Q | Close active window (WM_CLOSE) |
-| Ctrl + Alt + Q | Quit mini_tiler.exe and restore windows |
-
-### Launcher, Terminal & Lock
-
-| Keys | Action |
-| --- | --- |
-| Alt + D or Alt + Space | Toggle the rofi-style launcher (Alt + Space is swallowed by the low-level hook) |
-| Alt + Enter | Launch Windows Terminal (wt.exe) |
-| Ctrl + L | Launch plasma_lock.exe |
-| Up / Down / Enter / Esc | Navigate, launch, or dismiss inside the launcher |
-
-### Audio & Bar Mouse Controls
-
-| Input | Action |
-| --- | --- |
-| Volume Up / Volume Down | Adjust volume by +/-1% and show OSD (auto-hides after 2s) |
-| Volume Mute | Toggle mute and show OSD (auto-hides after 2s) |
-| Left-click speaker icon | Toggle persistent popup volume slider |
-| Right-click speaker icon | Open preset menu (100%, 75%, 50%, 25%, Mute/Unmute) |
-| Mouse wheel (speaker or OSD) | Adjust volume by +/-1% |
-| Left-click / drag inside OSD | Scrub volume slider; right-click inside OSD to toggle mute |
-| Left-click power icon | Open Lock Screen / Shutdown / Reboot / Sign Out menu |
-
-## License
-
-This project is licensed under the MIT License. See the LICENSE file for details.
+[binds]
+bind = ctrl+alt+n = exec:notepad.exe
