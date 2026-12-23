@@ -109,6 +109,9 @@ const IID IID_IAudioEndpointVolume = {
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14
 #endif
+#ifndef DWMWA_TRANSITIONS_FORBIDDEN
+#define DWMWA_TRANSITIONS_FORBIDDEN 3
+#endif
 
 // --- Structures ---
 typedef struct {
@@ -555,6 +558,12 @@ static RECT get_work_area(void) {
     return is_explorer_running() ? mi.rcWork : mi.rcMonitor;
 }
 
+static void set_dwm_transitions_disabled(HWND hwnd, BOOL disabled) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    BOOL val = disabled ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORBIDDEN, &val, sizeof(val));
+}
+
 static void strip_window_buttons(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -689,6 +698,7 @@ static void add_window_to_ws(int ws_id, HWND hwnd) {
     if (g_ws[ws_id].count < MAX_WINS) {
         g_ws[ws_id].wins[g_ws[ws_id].count++] = hwnd;
         g_ws[ws_id].last_focused = hwnd;
+        set_dwm_transitions_disabled(hwnd, TRUE);
         strip_window_buttons(hwnd);
     }
 }
@@ -845,8 +855,11 @@ static void restore_all_windows(void) {
     restore_window_buttons();
     for (int w = 1; w <= MAX_WS; w++) {
         for (int i = 0; i < g_ws[w].count; i++) {
-            if (IsWindow(g_ws[w].wins[i]))
-                ShowWindow(g_ws[w].wins[i], SW_SHOW);
+            HWND h = g_ws[w].wins[i];
+            if (IsWindow(h)) {
+                set_dwm_transitions_disabled(h, FALSE);
+                ShowWindow(h, SW_SHOW);
+            }
         }
     }
 }
