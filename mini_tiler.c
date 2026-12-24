@@ -87,8 +87,10 @@ struct IShellItemImageFactory {
 #define MAX_APP_CATS       64
 #define MAX_BAR_ITEMS      32
 #define MAX_CUSTOM_BINDS   64
+#define MAX_RULES          64
 #define MAX_DISKS          8
 #define APP_ICON_SIZE      16
+#define ROFI_ITEM_H        24
 #define TIMER_CLOCK        1
 #define TIMER_STATS        2
 #define TIMER_WALLPAPER    3
@@ -136,6 +138,7 @@ struct IShellItemImageFactory {
 #define HK_VOL_MUTE        12
 #define HK_LOCK            13
 #define HK_RELOAD_CFG      14
+#define HK_LAUNCHER_SPACE  15
 #define HK_SWITCH_BASE     100
 #define HK_MOVE_BASE       200
 #define HK_CUSTOM_BASE     1000
@@ -186,8 +189,15 @@ typedef struct {
     WCHAR target[MAX_PATH * 2];
     WCHAR category[64];
     BOOL is_shortcut;
+    BOOL is_apps_folder;
+    BOOL icon_loaded;
     HBITMAP hbmp;
 } AppEntry;
+
+typedef struct {
+    WCHAR pattern[64];
+    int ws_id;
+} WsRule;
 
 typedef struct {
     WCHAR letter;
@@ -259,6 +269,9 @@ static int g_disk_count = 0;
 static BarItem g_bar_items[MAX_BAR_ITEMS];
 static int g_bar_item_count = 0;
 
+static WsRule g_rules[MAX_RULES];
+static int g_rule_count = 0;
+
 static HotkeySpec g_hk_tile          = { MOD_CONTROL | MOD_ALT, 'T' };
 static HotkeySpec g_hk_quit          = { MOD_CONTROL | MOD_ALT, 'Q' };
 static HotkeySpec g_hk_close_win     = { MOD_ALT | MOD_SHIFT,   'Q' };
@@ -317,11 +330,17 @@ static BOOL g_vol_dragging = FALSE;
 // CPU sampling state
 static ULONGLONG g_prev_idle = 0, g_prev_kernel = 0, g_prev_user = 0;
 
-// Launcher state
+// Launcher state (lazy-indexed on first use)
 static AppEntry g_apps[MAX_APPS];
 static int g_app_count = 0;
+static BOOL g_apps_indexed = FALSE;
+static BOOL g_apps_folder_scanned = FALSE;
 static int g_match_idx[12];
 static int g_match_count = 0;
+
+// Static IP adapter buffer
+static PIP_ADAPTER_ADDRESSES g_ip_buf = NULL;
+static ULONG g_ip_buf_len = 0;
 
 // Pending launch detection
 static BOOL g_pending_active = FALSE;
@@ -350,6 +369,8 @@ static void tile_workspace(int ws_id);
 static RECT get_work_area(void);
 static void register_hotkeys(void);
 static void unregister_hotkeys(void);
+static void ensure_apps_indexed(BOOL include_apps_folder);
+static HBITMAP ensure_app_icon(int idx);
 
 // --- Helpers ---
 static void refresh_bar(void) {
@@ -366,6 +387,41 @@ static int find_workspace_for_hwnd(HWND hwnd) {
     for (int w = 1; w <= MAX_WS; w++) {
         for (int i = 0; i < g_ws[w].count; i++) {
             if (g_ws[w].wins[i] == hwnd) return w;
+        }
+    }
+    return 0;
+}
+
+static int match_window_rule(HWND hwnd) {
+    if (g_rule_count == 0 || !hwnd || !IsWindow(hwnd)) return 0;
+
+    WCHAR title[128] = L"";
+    GetWindowTextW(hwnd, title, 128);
+    _wcslwr(title);
+
+    WCHAR exe_name[MAX_PATH] = L"";
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid) {
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp) {
+            DWORD sz = MAX_PATH;
+            WCHAR full[MAX_PATH] = L"";
+            if (QueryFullProcessImageNameW(hp, 0, full, &sz)) {
+                WCHAR *sl = wcsrchr(full, L'\\');
+                wcsncpy(exe_name, sl ? sl + 1 : full, MAX_PATH - 1);
+                exe_name[MAX_PATH - 1] = L'\0';
+                _wcslwr(exe_name);
+            }
+            CloseHandle(hp);
+        }
+    }
+
+    for (int i = 0; i < g_rule_count; i++) {
+        if (g_rules[i].pattern[0] == L'\0') continue;
+        if ((exe_name[0] && wcsstr(exe_name, g_rules[i].pattern)) ||
+            (title[0] && wcsstr(title, g_rules[i].pattern))) {
+            return g_rules[i].ws_id;
         }
     }
     return 0;
@@ -488,20 +544,25 @@ static void update_disk_stat(void) {
 
 static void update_ip_stat(void) {
     wcscpy(g_ip_text, L"IP --");
-    ULONG buf_len = 16384;
-    PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);
-    if (!addrs) return;
+    if (!g_ip_buf) {
+        g_ip_buf_len = 16384;
+        g_ip_buf = (PIP_ADAPTER_ADDRESSES)malloc(g_ip_buf_len);
+        if (!g_ip_buf) return;
+    }
 
-    DWORD ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, addrs, &buf_len);
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG len = g_ip_buf_len;
+    DWORD ret = GetAdaptersAddresses(AF_INET, flags, NULL, g_ip_buf, &len);
     if (ret == ERROR_BUFFER_OVERFLOW) {
-        free(addrs);
-        addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_len);
-        if (!addrs) return;
-        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, addrs, &buf_len);
+        PIP_ADAPTER_ADDRESSES grown = (PIP_ADAPTER_ADDRESSES)realloc(g_ip_buf, len);
+        if (!grown) return;
+        g_ip_buf = grown;
+        g_ip_buf_len = len;
+        ret = GetAdaptersAddresses(AF_INET, flags, NULL, g_ip_buf, &len);
     }
 
     if (ret == NO_ERROR) {
-        for (PIP_ADAPTER_ADDRESSES a = addrs; a; a = a->Next) {
+        for (PIP_ADAPTER_ADDRESSES a = g_ip_buf; a; a = a->Next) {
             if (a->OperStatus != IfOperStatusUp) continue;
             if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
             for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
@@ -513,7 +574,6 @@ static void update_ip_stat(void) {
                         MultiByteToWideChar(CP_ACP, 0, ip_a, -1, ip_w, INET_ADDRSTRLEN);
                         if (wcscmp(ip_w, L"127.0.0.1") != 0) {
                             wsprintfW(g_ip_text, L"IP %s", ip_w);
-                            free(addrs);
                             return;
                         }
                     }
@@ -521,7 +581,6 @@ static void update_ip_stat(void) {
             }
         }
     }
-    free(addrs);
 }
 
 static void update_battery_stat(void) {
@@ -670,6 +729,7 @@ static void load_config(void) {
     set_default_disks();
     set_default_bar_order();
     g_custom_bind_count = 0;
+    g_rule_count = 0;
 
     WCHAR ini_path[MAX_PATH] = L"mini_tiler.ini";
     DWORD n = GetModuleFileNameW(NULL, ini_path, MAX_PATH);
@@ -751,6 +811,14 @@ static void load_config(void) {
                     wcsncpy(cb->cmd, cmd, _countof(cb->cmd) - 1); cb->cmd[_countof(cb->cmd) - 1] = L'\0';
                     g_custom_bind_count++;
                 }
+            }
+        } else if (wcscmp(section, L"rules") == 0) {
+            int ws_id = _wtoi(val);
+            if (key[0] && ws_id >= 1 && ws_id <= MAX_WS && g_rule_count < MAX_RULES) {
+                wcsncpy(g_rules[g_rule_count].pattern, key, 63);
+                g_rules[g_rule_count].pattern[63] = L'\0';
+                g_rules[g_rule_count].ws_id = ws_id;
+                g_rule_count++;
             }
         }
     }
@@ -1007,11 +1075,9 @@ static void place_window_with_insets(HWND hwnd, int vx, int vy, int vw, int vh) 
 
 static void focus_window(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return;
-    HWND fg = GetForegroundWindow();
-    DWORD cur_tid = GetCurrentThreadId(), fg_tid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
-    BOOL attached = (fg_tid && fg_tid != cur_tid) ? AttachThreadInput(cur_tid, fg_tid, TRUE) : FALSE;
-    ShowWindow(hwnd, SW_RESTORE); BringWindowToTop(hwnd); SetForegroundWindow(hwnd);
-    if (attached) AttachThreadInput(cur_tid, fg_tid, FALSE);
+    ShowWindow(hwnd, SW_RESTORE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
 }
 
 static void cleanup_dead_windows(void) {
@@ -1057,7 +1123,16 @@ static void tile_workspace(int ws_id) {
     }
 }
 
-static BOOL CALLBACK enum_adopt_cb(HWND hwnd, LPARAM lp) { (void)lp; if (!is_ignored_window(hwnd)) add_window_to_ws(g_current_ws, hwnd); return TRUE; }
+static BOOL CALLBACK enum_adopt_cb(HWND hwnd, LPARAM lp) {
+    (void)lp;
+    if (!is_ignored_window(hwnd)) {
+        int target_ws = match_window_rule(hwnd);
+        if (target_ws < 1 || target_ws > MAX_WS) target_ws = g_current_ws;
+        add_window_to_ws(target_ws, hwnd);
+        if (target_ws != g_current_ws) ShowWindow(hwnd, SW_HIDE);
+    }
+    return TRUE;
+}
 static void adopt_and_tile(void) { EnumWindows(enum_adopt_cb, 0); tile_workspace(g_current_ws); refresh_bar(); }
 static BOOL CALLBACK enum_snapshot_cb(HWND hwnd, LPARAM lp) { (void)lp; if (!is_ignored_window(hwnd) && g_pending_existing_count < 128) g_pending_existing[g_pending_existing_count++] = hwnd; return TRUE; }
 
@@ -1092,18 +1167,24 @@ static void move_active_to_ws(int target_ws) {
     if (target_ws < 1 || target_ws > MAX_WS || target_ws == g_current_ws) return;
     HWND hwnd = GetForegroundWindow();
     if (!hwnd || is_ignored_window(hwnd)) return;
-    for (int w = 1; w <= MAX_WS; w++) {
-        for (int i = 0; i < g_ws[w].count; i++) {
-            if (g_ws[w].wins[i] == hwnd) {
-                for (int j = i; j < g_ws[w].count - 1; j++) g_ws[w].wins[j] = g_ws[w].wins[j + 1];
-                g_ws[w].count--;
-                if (g_ws[w].last_focused == hwnd) g_ws[w].last_focused = (g_ws[w].count > 0) ? g_ws[w].wins[g_ws[w].count - 1] : NULL;
+    int old_ws = find_workspace_for_hwnd(hwnd);
+    if (old_ws > 0) {
+        for (int i = 0; i < g_ws[old_ws].count; i++) {
+            if (g_ws[old_ws].wins[i] == hwnd) {
+                for (int j = i; j < g_ws[old_ws].count - 1; j++) g_ws[old_ws].wins[j] = g_ws[old_ws].wins[j + 1];
+                g_ws[old_ws].count--;
+                if (g_ws[old_ws].last_focused == hwnd)
+                    g_ws[old_ws].last_focused = (g_ws[old_ws].count > 0) ? g_ws[old_ws].wins[g_ws[old_ws].count - 1] : NULL;
                 break;
             }
         }
     }
-    add_window_to_ws(target_ws, hwnd); ShowWindow(hwnd, SW_HIDE); tile_workspace(g_current_ws);
-    if (g_ws[g_current_ws].last_focused) focus_window(g_ws[g_current_ws].last_focused);
+    add_window_to_ws(target_ws, hwnd);
+    ShowWindow(hwnd, SW_HIDE);
+    cleanup_dead_windows();
+    tile_workspace(g_current_ws);
+    if (g_ws[g_current_ws].last_focused && IsWindow(g_ws[g_current_ws].last_focused))
+        focus_window(g_ws[g_current_ws].last_focused);
     refresh_bar();
 }
 
@@ -1213,7 +1294,7 @@ static LRESULT CALLBACK wp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// --- Icon Helpers & App Indexing ---
+// --- Lazy Icon Helpers & App Indexing ---
 static HBITMAP icon_to_hbitmap(HICON hicon, int size) {
     if (!hicon) return NULL;
     BITMAPINFO bmi = { 0 };
@@ -1249,32 +1330,70 @@ static HBITMAP load_file_icon_bitmap(const WCHAR *path) {
     return NULL;
 }
 
+static HBITMAP load_apps_folder_icon_bitmap(const WCHAR *target) {
+    const WCHAR *prefix = L"explorer.exe shell:AppsFolder\\";
+    size_t plen = wcslen(prefix);
+    if (!target || _wcsnicmp(target, prefix, plen) != 0) return NULL;
+    const WCHAR *app_id = target + plen;
+    if (!app_id[0]) return NULL;
+
+    IShellItem *apps_folder = NULL;
+    if (FAILED(SHGetKnownFolderItem(&FOLDERID_AppsFolder_C, KF_FLAG_DEFAULT, NULL, &IID_IShellItem_C, (void **)&apps_folder)) || !apps_folder)
+        return NULL;
+
+    HBITMAP hbmp = NULL;
+    IEnumShellItems *enum_items = NULL;
+    if (SUCCEEDED(apps_folder->lpVtbl->BindToHandler(apps_folder, NULL, &BHID_EnumItems_C, &IID_IEnumShellItems_C, (void **)&enum_items)) && enum_items) {
+        IShellItem *item = NULL;
+        ULONG fetched = 0;
+        while (enum_items->lpVtbl->Next(enum_items, 1, &item, &fetched) == S_OK && fetched == 1) {
+            PWSTR cur_id = NULL;
+            if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_PARENTRELATIVEPARSING, &cur_id)) && cur_id) {
+                if (_wcsicmp(cur_id, app_id) == 0) {
+                    IShellItemImageFactory *img_factory = NULL;
+                    if (SUCCEEDED(item->lpVtbl->QueryInterface(item, &IID_IShellItemImageFactory_C, (void **)&img_factory)) && img_factory) {
+                        SIZE sz = { APP_ICON_SIZE, APP_ICON_SIZE };
+                        if (FAILED(img_factory->lpVtbl->GetImage(img_factory, sz, SIIGBF_ICONONLY, &hbmp)))
+                            hbmp = NULL;
+                        img_factory->lpVtbl->Release(img_factory);
+                    }
+                    CoTaskMemFree(cur_id);
+                    item->lpVtbl->Release(item);
+                    break;
+                }
+                CoTaskMemFree(cur_id);
+            }
+            item->lpVtbl->Release(item);
+        }
+        enum_items->lpVtbl->Release(enum_items);
+    }
+    apps_folder->lpVtbl->Release(apps_folder);
+    return hbmp;
+}
+
 static void free_app_icons(void) {
     for (int i = 0; i < g_app_count; i++) {
         if (g_apps[i].hbmp) {
             DeleteObject(g_apps[i].hbmp);
             g_apps[i].hbmp = NULL;
         }
+        g_apps[i].icon_loaded = FALSE;
     }
 }
 
-static void add_app(const WCHAR *name, const WCHAR *target, const WCHAR *category, BOOL is_shortcut, HBITMAP hbmp) {
-    if (g_app_count >= MAX_APPS) {
-        if (hbmp) DeleteObject(hbmp);
-        return;
-    }
+static void add_app(const WCHAR *name, const WCHAR *target, const WCHAR *category, BOOL is_shortcut, BOOL is_apps_folder) {
+    if (g_app_count >= MAX_APPS) return;
     for (int i = 0; i < g_app_count; i++) {
-        if (_wcsicmp(g_apps[i].name, name) == 0) {
-            if (hbmp) DeleteObject(hbmp);
-            return;
-        }
+        if (_wcsicmp(g_apps[i].name, name) == 0) return;
     }
     wcsncpy(g_apps[g_app_count].name, name, 127); g_apps[g_app_count].name[127] = L'\0';
     wcsncpy(g_apps[g_app_count].target, target, (MAX_PATH * 2) - 1); g_apps[g_app_count].target[(MAX_PATH * 2) - 1] = L'\0';
     const WCHAR *cat = (category && category[0]) ? category : L"General";
     wcsncpy(g_apps[g_app_count].category, cat, 63); g_apps[g_app_count].category[63] = L'\0';
     g_apps[g_app_count].is_shortcut = is_shortcut;
-    g_apps[g_app_count].hbmp = hbmp;
+    g_apps[g_app_count].is_apps_folder = is_apps_folder;
+    g_apps[g_app_count].icon_loaded = FALSE;
+    g_apps[g_app_count].hbmp = NULL;
     g_app_count++;
 }
 
@@ -1294,10 +1413,7 @@ static void scan_dir_for_lnk(const WCHAR *dir, const WCHAR *category) {
                 WCHAR name[128]; size_t nlen = (len - 4 < 127) ? (len - 4) : 127;
                 wcsncpy(name, fd.cFileName, nlen); name[nlen] = L'\0';
                 WCHAR lower[128]; wcscpy(lower, name); _wcslwr(lower);
-                if (!wcsstr(lower, L"uninstall")) {
-                    HBITMAP hbmp = load_file_icon_bitmap(full);
-                    add_app(name, full, category, TRUE, hbmp);
-                }
+                if (!wcsstr(lower, L"uninstall")) add_app(name, full, category, TRUE, FALSE);
             }
         }
     } while (FindNextFileW(hFind, &fd) && g_app_count < MAX_APPS);
@@ -1305,6 +1421,9 @@ static void scan_dir_for_lnk(const WCHAR *dir, const WCHAR *category) {
 }
 
 static void scan_apps_folder(void) {
+    if (g_apps_folder_scanned) return;
+    g_apps_folder_scanned = TRUE;
+
     IShellItem *apps_folder = NULL;
     if (FAILED(SHGetKnownFolderItem(&FOLDERID_AppsFolder_C, KF_FLAG_DEFAULT, NULL, &IID_IShellItem_C, (void **)&apps_folder)) || !apps_folder)
         return;
@@ -1314,25 +1433,14 @@ static void scan_apps_folder(void) {
         IShellItem *item = NULL;
         ULONG fetched = 0;
         while (enum_items->lpVtbl->Next(enum_items, 1, &item, &fetched) == S_OK && fetched == 1 && g_app_count < MAX_APPS) {
-            PWSTR name = NULL;
-            PWSTR app_id = NULL;
+            PWSTR name = NULL, app_id = NULL;
             if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_NORMALDISPLAY, &name)) &&
                 SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_PARENTRELATIVEPARSING, &app_id))) {
                 if (name && name[0] && app_id && app_id[0]) {
-                    WCHAR lower[128];
-                    wcsncpy(lower, name, 127); lower[127] = L'\0'; _wcslwr(lower);
+                    WCHAR lower[128]; wcsncpy(lower, name, 127); lower[127] = L'\0'; _wcslwr(lower);
                     if (!wcsstr(lower, L"uninstall")) {
-                        HBITMAP hbmp = NULL;
-                        IShellItemImageFactory *img_factory = NULL;
-                        if (SUCCEEDED(item->lpVtbl->QueryInterface(item, &IID_IShellItemImageFactory_C, (void **)&img_factory)) && img_factory) {
-                            SIZE sz = { APP_ICON_SIZE, APP_ICON_SIZE };
-                            if (FAILED(img_factory->lpVtbl->GetImage(img_factory, sz, SIIGBF_ICONONLY, &hbmp)))
-                                hbmp = NULL;
-                            img_factory->lpVtbl->Release(img_factory);
-                        }
-                        WCHAR cmd[MAX_PATH * 2];
-                        wsprintfW(cmd, L"explorer.exe shell:AppsFolder\\%s", app_id);
-                        add_app(name, cmd, L"Apps", TRUE, hbmp);
+                        WCHAR cmd[MAX_PATH * 2]; wsprintfW(cmd, L"explorer.exe shell:AppsFolder\\%s", app_id);
+                        add_app(name, cmd, L"Apps", TRUE, TRUE);
                     }
                 }
             }
@@ -1353,24 +1461,40 @@ static int cmp_app_entry(const void *a, const void *b) {
     return _wcsicmp(ea->name, eb->name);
 }
 
-static void index_apps(void) {
-    free_app_icons();
-    g_app_count = 0;
-    add_app(L"Terminal",             L"wt.exe",         L"System", FALSE, load_file_icon_bitmap(L"wt.exe"));
-    add_app(L"PowerShell",           L"powershell.exe", L"System", FALSE, load_file_icon_bitmap(L"powershell.exe"));
-    add_app(L"Command Prompt (cmd)", L"cmd.exe",        L"System", FALSE, load_file_icon_bitmap(L"cmd.exe"));
-    add_app(L"Notepad",              L"notepad.exe",    L"System", FALSE, load_file_icon_bitmap(L"notepad.exe"));
-    add_app(L"Calculator",           L"calc.exe",       L"System", FALSE, load_file_icon_bitmap(L"calc.exe"));
-    add_app(L"File Explorer",        L"explorer.exe",   L"System", FALSE, load_file_icon_bitmap(L"explorer.exe"));
+static void ensure_apps_indexed(BOOL include_apps_folder) {
+    if (!g_apps_indexed) {
+        g_app_count = 0;
+        add_app(L"Terminal",             L"wt.exe",         L"System", FALSE, FALSE);
+        add_app(L"PowerShell",           L"powershell.exe", L"System", FALSE, FALSE);
+        add_app(L"Command Prompt (cmd)", L"cmd.exe",        L"System", FALSE, FALSE);
+        add_app(L"Notepad",              L"notepad.exe",    L"System", FALSE, FALSE);
+        add_app(L"Calculator",           L"calc.exe",       L"System", FALSE, FALSE);
+        add_app(L"File Explorer",        L"explorer.exe",   L"System", FALSE, FALSE);
 
-    WCHAR path[MAX_PATH];
-    if (ExpandEnvironmentStringsW(L"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs", path, MAX_PATH))
-        scan_dir_for_lnk(path, L"");
-    if (ExpandEnvironmentStringsW(L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs", path, MAX_PATH))
-        scan_dir_for_lnk(path, L"");
+        WCHAR path[MAX_PATH];
+        if (ExpandEnvironmentStringsW(L"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs", path, MAX_PATH))
+            scan_dir_for_lnk(path, L"");
+        if (ExpandEnvironmentStringsW(L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs", path, MAX_PATH))
+            scan_dir_for_lnk(path, L"");
 
-    scan_apps_folder();
-    qsort(g_apps, (size_t)g_app_count, sizeof(AppEntry), cmp_app_entry);
+        g_apps_indexed = TRUE;
+        qsort(g_apps, (size_t)g_app_count, sizeof(AppEntry), cmp_app_entry);
+    }
+
+    if (include_apps_folder && !g_apps_folder_scanned) {
+        scan_apps_folder();
+        qsort(g_apps, (size_t)g_app_count, sizeof(AppEntry), cmp_app_entry);
+    }
+}
+
+static HBITMAP ensure_app_icon(int idx) {
+    if (idx < 0 || idx >= g_app_count) return NULL;
+    AppEntry *a = &g_apps[idx];
+    if (a->icon_loaded) return a->hbmp;
+    a->icon_loaded = TRUE;
+    if (a->is_apps_folder) a->hbmp = load_apps_folder_icon_bitmap(a->target);
+    else a->hbmp = load_file_icon_bitmap(a->target);
+    return a->hbmp;
 }
 
 static void launch_target(const WCHAR *target) {
@@ -1378,7 +1502,6 @@ static void launch_target(const WCHAR *target) {
     g_pending_existing_count = 0; EnumWindows(enum_snapshot_cb, 0);
     g_pending_expires = GetTickCount() + 6000; g_pending_active = TRUE;
 
-    // Direct launch for existing files/shortcuts (prevents splitting paths with spaces)
     if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) {
         ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
         return;
@@ -1401,6 +1524,7 @@ static void launch_target(const WCHAR *target) {
 static void show_apps_menu(HWND hwnd, const RECT *btn_rc) {
     hide_volume_osd();
     close_launcher();
+    ensure_apps_indexed(TRUE);
 
     HMENU root = CreatePopupMenu();
     WCHAR cats[MAX_APP_CATS][64];
@@ -1420,19 +1544,18 @@ static void show_apps_menu(HWND hwnd, const RECT *btn_rc) {
             AppendMenuW(root, MF_POPUP, (UINT_PTR)submenus[ci], cats[ci]);
         }
         if (ci >= 0) {
+            HBITMAP hbmp = ensure_app_icon(i);
             MENUITEMINFOW mii = { 0 };
             mii.cbSize = sizeof(mii);
-            mii.fMask = MIIM_ID | MIIM_STRING | (g_apps[i].hbmp ? MIIM_BITMAP : 0);
+            mii.fMask = MIIM_ID | MIIM_STRING | (hbmp ? MIIM_BITMAP : 0);
             mii.wID = (UINT)(IDM_APP_BASE + i);
             mii.dwTypeData = g_apps[i].name;
-            mii.hbmpItem = g_apps[i].hbmp;
+            mii.hbmpItem = hbmp;
             InsertMenuItemW(submenus[ci], (UINT)GetMenuItemCount(submenus[ci]), TRUE, &mii);
         }
     }
 
-    if (cat_count == 0) {
-        AppendMenuW(root, MF_STRING | MF_GRAYED, 0, L"No applications indexed");
-    }
+    if (cat_count == 0) AppendMenuW(root, MF_STRING | MF_GRAYED, 0, L"No applications indexed");
 
     RECT brc; GetWindowRect(hwnd, &brc);
     SetForegroundWindow(hwnd);
@@ -1447,8 +1570,13 @@ static void show_apps_menu(HWND hwnd, const RECT *btn_rc) {
     }
 }
 
-// --- Native Rofi-Style Launcher Popup ---
-static void close_launcher(void) { if (g_rofi_hwnd && IsWindow(g_rofi_hwnd)) { DestroyWindow(g_rofi_hwnd); g_rofi_hwnd = NULL; g_rofi_edit = NULL; g_rofi_list = NULL; } }
+// --- Native Rofi-Style Launcher Popup (with 16x16 Icons) ---
+static void close_launcher(void) {
+    if (g_rofi_hwnd && IsWindow(g_rofi_hwnd)) {
+        DestroyWindow(g_rofi_hwnd);
+        g_rofi_hwnd = NULL; g_rofi_edit = NULL; g_rofi_list = NULL;
+    }
+}
 
 static void update_launcher_results(void) {
     if (!g_rofi_edit || !g_rofi_list) return;
@@ -1465,9 +1593,8 @@ static void update_launcher_results(void) {
         }
     }
     for (int i = 0; i < g_match_count; i++) {
-        WCHAR line[140]; AppEntry *a = &g_apps[g_match_idx[i]];
-        wsprintfW(line, L"%s%s", a->is_shortcut ? L"  " : L"* ", a->name);
-        SendMessageW(g_rofi_list, LB_ADDSTRING, 0, (LPARAM)line);
+        AppEntry *a = &g_apps[g_match_idx[i]];
+        SendMessageW(g_rofi_list, LB_ADDSTRING, 0, (LPARAM)a->name);
     }
     if (g_match_count > 0) SendMessageW(g_rofi_list, LB_SETCURSEL, 0, 0);
 }
@@ -1502,7 +1629,44 @@ static LRESULT CALLBACK list_sub_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static LRESULT CALLBACK rofi_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case WM_COMMAND: if (LOWORD(wp) == 101 && HIWORD(wp) == EN_CHANGE) update_launcher_results(); else if (LOWORD(wp) == 102 && HIWORD(wp) == LBN_DBLCLK) submit_launcher(); return 0;
+        case WM_MEASUREITEM: {
+            MEASUREITEMSTRUCT *mis = (MEASUREITEMSTRUCT *)lp;
+            if (mis->CtlID == 102) { mis->itemHeight = ROFI_ITEM_H; return TRUE; }
+            break;
+        }
+        case WM_DRAWITEM: {
+            DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *)lp;
+            if (dis->CtlID == 102 && dis->itemID != (UINT)-1 && (int)dis->itemID < g_match_count) {
+                BOOL selected = (dis->itemState & ODS_SELECTED) != 0;
+                HBRUSH bg = CreateSolidBrush(selected ? COL_ROFI_SEL : COL_ROFI_BG);
+                FillRect(dis->hDC, &dis->rcItem, bg);
+                DeleteObject(bg);
+
+                int app_idx = g_match_idx[dis->itemID];
+                HBITMAP hbmp = ensure_app_icon(app_idx);
+                if (hbmp) {
+                    HDC mem_dc = CreateCompatibleDC(dis->hDC);
+                    HGDIOBJ old = SelectObject(mem_dc, hbmp);
+                    int iy = dis->rcItem.top + ((dis->rcItem.bottom - dis->rcItem.top) - APP_ICON_SIZE) / 2;
+                    BitBlt(dis->hDC, dis->rcItem.left + 6, iy, APP_ICON_SIZE, APP_ICON_SIZE, mem_dc, 0, 0, SRCCOPY);
+                    SelectObject(mem_dc, old);
+                    DeleteDC(mem_dc);
+                }
+
+                RECT tr = dis->rcItem;
+                tr.left += 28;
+                SetBkMode(dis->hDC, TRANSPARENT);
+                SetTextColor(dis->hDC, selected ? RGB(255, 255, 255) : COL_BAR_FG);
+                SelectObject(dis->hDC, g_rofi_font);
+                DrawTextW(dis->hDC, g_apps[app_idx].name, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == 101 && HIWORD(wp) == EN_CHANGE) update_launcher_results();
+            else if (LOWORD(wp) == 102 && HIWORD(wp) == LBN_DBLCLK) submit_launcher();
+            return 0;
         case WM_CTLCOLOREDIT: SetTextColor((HDC)wp, RGB(255, 255, 255)); SetBkColor((HDC)wp, COL_ROFI_INPUT); return (LRESULT)g_br_rofi_input;
         case WM_CTLCOLORLISTBOX: SetTextColor((HDC)wp, COL_BAR_FG); SetBkColor((HDC)wp, COL_ROFI_BG); return (LRESULT)g_br_rofi_bg;
         case WM_DESTROY: g_rofi_hwnd = NULL; return 0;
@@ -1513,30 +1677,41 @@ static LRESULT CALLBACK rofi_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void toggle_launcher(void) {
     hide_volume_osd();
     if (g_rofi_hwnd && IsWindow(g_rofi_hwnd)) { close_launcher(); return; }
+    ensure_apps_indexed(FALSE);
     RECT wa = get_work_area(); int pw = 560, ph = 340;
     int px = wa.left + ((wa.right - wa.left) - pw) / 2, py = wa.top + ((wa.bottom - wa.top) - ph) / 3;
     g_rofi_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"MiniTilerRofiClass", L"MiniTilerLauncher", WS_POPUP | WS_BORDER | WS_VISIBLE, px, py, pw, ph, NULL, NULL, g_hInst, NULL);
     g_rofi_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 10, 10, pw - 20, 26, g_rofi_hwnd, (HMENU)101, g_hInst, NULL);
     SendMessageW(g_rofi_edit, WM_SETFONT, (WPARAM)g_rofi_font, TRUE); g_orig_edit_proc = (WNDPROC)SetWindowLongPtrW(g_rofi_edit, GWLP_WNDPROC, (LONG_PTR)edit_sub_proc);
-    g_rofi_list = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 10, 44, pw - 20, ph - 54, g_rofi_hwnd, (HMENU)102, g_hInst, NULL);
+    g_rofi_list = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 10, 44, pw - 20, ph - 54, g_rofi_hwnd, (HMENU)102, g_hInst, NULL);
     SendMessageW(g_rofi_list, WM_SETFONT, (WPARAM)g_rofi_font, TRUE); g_orig_list_proc = (WNDPROC)SetWindowLongPtrW(g_rofi_list, GWLP_WNDPROC, (LONG_PTR)list_sub_proc);
     update_launcher_results(); focus_window(g_rofi_hwnd); SetFocus(g_rofi_edit);
 }
 
-// --- Low-Level Keyboard Hook ---
+// --- Low-Level Keyboard Hook (guard for Alt+Space fallback) ---
 static LRESULT CALLBACK kb_hook_proc(int nCode, WPARAM wp, LPARAM lp) {
-    if (nCode >= 0) {
+    if (nCode == HC_ACTION) {
         KBDLLHOOKSTRUCT *kb = (KBDLLHOOKSTRUCT *)lp;
         if (kb->vkCode == VK_SPACE) {
-            BOOL alt_down = (kb->flags & LLKHF_ALTDOWN) != 0 || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-            if ((wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) && alt_down) { g_alt_space_swallowed = TRUE; PostMessageW(g_bar_hwnd, WM_OPEN_LAUNCHER, 0, 0); return 1; }
-            if ((wp == WM_KEYUP || wp == WM_SYSKEYUP) && (g_alt_space_swallowed || alt_down)) { g_alt_space_swallowed = FALSE; return 1; }
+            BOOL alt_down = ((kb->flags & LLKHF_ALTDOWN) != 0) ||
+                            ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+            if ((wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) && alt_down) {
+                if (!g_alt_space_swallowed) {
+                    g_alt_space_swallowed = TRUE;
+                    PostMessageW(g_bar_hwnd, WM_OPEN_LAUNCHER, 0, 0);
+                }
+                return 1;
+            }
+            if ((wp == WM_KEYUP || wp == WM_SYSKEYUP) && g_alt_space_swallowed) {
+                g_alt_space_swallowed = FALSE;
+                return 1;
+            }
         }
     }
     return CallNextHookEx(g_kb_hook, nCode, wp, lp);
 }
 
-// --- WinEvent Hooks ---
+// --- WinEvent Hooks (with [rules] routing & hardened Steam teardown) ---
 static void CALLBACK win_event_cb(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
     (void)hook; (void)idChild; (void)dwEventThread; (void)dwmsEventTime;
     if (idObject != OBJID_WINDOW) return;
@@ -1546,18 +1721,35 @@ static void CALLBACK win_event_cb(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LO
             GetWindowTextW(hwnd, g_active_title, 128); refresh_bar();
         }
     } else if (event == EVENT_OBJECT_DESTROY) {
-        if (is_tracked(hwnd)) {
-            int before = g_ws[g_current_ws].count; cleanup_dead_windows();
-            if (g_current_ws > 1 && before > 0 && g_ws[g_current_ws].count == 0) {
-                int fallback = 1; for (int w = MAX_WS; w >= 1; w--) if (g_ws[w].count > 0) { fallback = w; break; }
+        int ws_of_win = find_workspace_for_hwnd(hwnd);
+        if (ws_of_win > 0) {
+            int before = g_ws[ws_of_win].count;
+            cleanup_dead_windows();
+            if (ws_of_win == g_current_ws && g_current_ws > 1 && before > 0 && g_ws[g_current_ws].count == 0) {
+                int fallback = 1;
+                for (int w = MAX_WS; w >= 1; w--) if (g_ws[w].count > 0) { fallback = w; break; }
                 switch_workspace(fallback);
-            } else { tile_workspace(g_current_ws); refresh_bar(); }
+            } else {
+                if (ws_of_win == g_current_ws) tile_workspace(g_current_ws);
+                refresh_bar();
+            }
         }
     } else if (event == EVENT_OBJECT_SHOW && g_pending_active) {
         if (GetTickCount() > g_pending_expires) { g_pending_active = FALSE; return; }
         BOOL existed = FALSE; for (int i = 0; i < g_pending_existing_count; i++) if (g_pending_existing[i] == hwnd) { existed = TRUE; break; }
         if (!existed && !is_ignored_window(hwnd)) {
-            g_pending_active = FALSE; add_window_to_ws(g_current_ws, hwnd); tile_workspace(g_current_ws); focus_window(hwnd); refresh_bar(); SetTimer(g_bar_hwnd, TIMER_RETILE, 500, NULL);
+            g_pending_active = FALSE;
+            int target_ws = match_window_rule(hwnd);
+            if (target_ws < 1 || target_ws > MAX_WS) target_ws = g_current_ws;
+            add_window_to_ws(target_ws, hwnd);
+            if (target_ws != g_current_ws) {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                tile_workspace(g_current_ws);
+                focus_window(hwnd);
+                SetTimer(g_bar_hwnd, TIMER_RETILE, 500, NULL);
+            }
+            refresh_bar();
         }
     }
 }
@@ -1790,6 +1982,7 @@ static void register_hotkeys(void) {
     if (g_hotkeys_registered) return;
     RegisterHotKey(NULL, HK_TILE, g_hk_tile.mods, g_hk_tile.vk); RegisterHotKey(NULL, HK_QUIT, g_hk_quit.mods, g_hk_quit.vk);
     RegisterHotKey(NULL, HK_CLOSE_WIN, g_hk_close_win.mods, g_hk_close_win.vk); RegisterHotKey(NULL, HK_LAUNCHER_D, g_hk_launcher.mods, g_hk_launcher.vk);
+    RegisterHotKey(NULL, HK_LAUNCHER_SPACE, MOD_ALT, VK_SPACE);
     RegisterHotKey(NULL, HK_TOGGLE_LAYOUT, g_hk_toggle_layout.mods, g_hk_toggle_layout.vk); RegisterHotKey(NULL, HK_TERMINAL, g_hk_terminal.mods, g_hk_terminal.vk);
     RegisterHotKey(NULL, HK_PREV_WS, g_hk_prev_ws.mods, g_hk_prev_ws.vk); RegisterHotKey(NULL, HK_NEXT_WS, g_hk_next_ws.mods, g_hk_next_ws.vk);
     RegisterHotKey(NULL, HK_LOCK, g_hk_lock.mods, g_hk_lock.vk); RegisterHotKey(NULL, HK_RELOAD_CFG, g_hk_reload.mods, g_hk_reload.vk);
@@ -1802,6 +1995,7 @@ static void register_hotkeys(void) {
 static void unregister_hotkeys(void) {
     if (!g_hotkeys_registered) return;
     UnregisterHotKey(NULL, HK_TILE); UnregisterHotKey(NULL, HK_QUIT); UnregisterHotKey(NULL, HK_CLOSE_WIN); UnregisterHotKey(NULL, HK_LAUNCHER_D);
+    UnregisterHotKey(NULL, HK_LAUNCHER_SPACE);
     UnregisterHotKey(NULL, HK_TOGGLE_LAYOUT); UnregisterHotKey(NULL, HK_TERMINAL); UnregisterHotKey(NULL, HK_PREV_WS); UnregisterHotKey(NULL, HK_NEXT_WS);
     UnregisterHotKey(NULL, HK_LOCK); UnregisterHotKey(NULL, HK_RELOAD_CFG); UnregisterHotKey(NULL, HK_VOL_UP); UnregisterHotKey(NULL, HK_VOL_DOWN); UnregisterHotKey(NULL, HK_VOL_MUTE);
     for (int i = 1; i <= MAX_WS; i++) { UnregisterHotKey(NULL, HK_SWITCH_BASE + i); UnregisterHotKey(NULL, HK_MOVE_BASE + i); }
@@ -1827,7 +2021,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     wc.lpfnWndProc = vol_osd_wnd_proc; wc.lpszClassName = L"MiniTilerVolOSDClass"; RegisterClassW(&wc);
     wc.lpfnWndProc = rofi_wnd_proc; wc.hbrBackground = g_br_rofi_bg; wc.lpszClassName = L"MiniTilerRofiClass"; RegisterClassW(&wc);
 
-    index_apps(); update_system_stats(); update_slow_stats();
+    update_system_stats(); update_slow_stats();
 
     POINT pt = { 0, 0 }; MONITORINFO mi; mi.cbSize = sizeof(mi); GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
     int mon_w = mi.rcMonitor.right - mi.rcMonitor.left, mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
@@ -1846,9 +2040,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     g_hook_obj = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, NULL, win_event_cb, 0, 0, ev_flags);
 
     SetTimer(g_bar_hwnd, TIMER_CLOCK, 1000, NULL);
-    SetTimer(g_bar_hwnd, TIMER_STATS, 2000, NULL);
-    SetTimer(g_bar_hwnd, TIMER_SLOW_STATS, 15000, NULL);
-    SetTimer(g_bar_hwnd, TIMER_WALLPAPER, 2000, NULL);
+    SetTimer(g_bar_hwnd, TIMER_STATS, 5000, NULL);
+    SetTimer(g_bar_hwnd, TIMER_SLOW_STATS, 30000, NULL);
+    SetTimer(g_bar_hwnd, TIMER_WALLPAPER, 15000, NULL);
 
     adopt_and_tile();
 
@@ -1859,7 +2053,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
             if (id == HK_TILE) adopt_and_tile();
             else if (id == HK_QUIT) break;
             else if (id == HK_CLOSE_WIN) { HWND fg = GetForegroundWindow(); if (fg && !is_ignored_window(fg)) PostMessageW(fg, WM_CLOSE, 0, 0); }
-            else if (id == HK_LAUNCHER_D) toggle_launcher();
+            else if (id == HK_LAUNCHER_D || id == HK_LAUNCHER_SPACE) toggle_launcher();
             else if (id == HK_TOGGLE_LAYOUT) { g_layout_columns = !g_layout_columns; tile_workspace(g_current_ws); }
             else if (id == HK_TERMINAL) launch_target(L"wt.exe");
             else if (id == HK_PREV_WS) cycle_workspace(-1);
@@ -1880,6 +2074,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     if (g_hook_fg) UnhookWinEvent(g_hook_fg); if (g_hook_obj) UnhookWinEvent(g_hook_obj); if (g_kb_hook) UnhookWindowsHookEx(g_kb_hook);
     restore_all_windows();
     free_app_icons();
+    if (g_ip_buf) { free(g_ip_buf); g_ip_buf = NULL; g_ip_buf_len = 0; }
     if (g_ep_vol) g_ep_vol->lpVtbl->Release(g_ep_vol);
     if (g_wp_bitmap) DeleteObject(g_wp_bitmap); if (g_font) DeleteObject(g_font); if (g_rofi_font) DeleteObject(g_rofi_font);
     if (g_br_rofi_bg) DeleteObject(g_br_rofi_bg); if (g_br_rofi_input) DeleteObject(g_br_rofi_input);
