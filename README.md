@@ -78,7 +78,7 @@ If `VsDevCmd.bat` works cleanly in your environment:
 
 ### Direct `build.bat` (Bypassing Broken `VsDevCmd.bat` / Side-by-Side VS 18 Hooks)
 
-If `VsDevCmd.bat` errors out due to side-by-side Visual Studio 18 / extension scripts, set the confirmed MSVC toolset and Windows SDK paths directly in `build.bat`:
+If `VsDevCmd.bat` errors out due to side-by-side Visual Studio 18 / extension scripts, set the confirmed MSVC toolset and Windows SDK paths directly in `build.bat` to compile both `mini_tiler.exe` and `plasma_lock.exe`:
 
     @echo off
     set "VCTOOLS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207"
@@ -91,9 +91,19 @@ If `VsDevCmd.bat` errors out due to side-by-side Visual Studio 18 / extension sc
 
     cl /O2 /W3 /D_CRT_SECURE_NO_WARNINGS mini_tiler.c /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib dwmapi.lib shell32.lib advapi32.lib ole32.lib windowscodecs.lib iphlpapi.lib ws2_32.lib
 
+    if exist plasma_lock.c (
+        cl /O2 /W3 /D_CRT_SECURE_NO_WARNINGS plasma_lock.c /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib advapi32.lib
+    )
+
+### Compiling the Plasma Screen Saver (`plasma_lock.exe`) Standalone
+
+Place `plasma_lock.exe` in the same folder as `mini_tiler.exe` so `Ctrl+L` and the Power menu find it automatically:
+
+    cl /O2 /W3 /D_CRT_SECURE_NO_WARNINGS plasma_lock.c /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib advapi32.lib
+
 ## Verification Checklist
 
-1. Run `build.bat` and confirm `mini_tiler.exe` compiles cleanly with no errors.
+1. Run `build.bat` and confirm both `mini_tiler.exe` and `plasma_lock.exe` compile cleanly with no errors.
 2. Confirm `apps` is in `order` inside `mini_tiler.ini` and reload (`Ctrl+Alt+R`) or restart.
 3. Click **Apps**, verify categories and items are sorted alphabetically with 16x16 icons, and confirm Store/MSIX apps (e.g., **Affinity**) appear by friendly name and launch.
 4. Test launching a space-containing Start Menu shortcut from the Rofi launcher (`Alt+D` or `Alt+Space`).
