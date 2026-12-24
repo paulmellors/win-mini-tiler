@@ -1,6 +1,6 @@
 # MiniTiler (`mini_tiler.c`)
 
-A lightweight, single-file C tiling window manager and status bar for Windows with an INI-driven 3-zone bar, clickable per-drive disk pills, native Rofi-style launcher, Core Audio volume OSD, WIC wallpaper fallback, and screen-lock integration.
+A lightweight, single-file C tiling window manager and status bar for Windows with an INI-driven 3-zone bar, categorized XFCE-style **Apps** popup menu with 16×16 icons and `FOLDERID_AppsFolder` support, clickable per-drive disk pills, native Rofi-style launcher, Core Audio volume OSD, WIC wallpaper fallback, and screen-lock integration.
 
 ## Features
 
@@ -9,8 +9,13 @@ A lightweight, single-file C tiling window manager and status bar for Windows wi
   - Up to 10 workspaces (`1`–`10`) with per-workspace focus memory, `prev_ws` / `next_ws` cycling, and moving the active window between workspaces.
   - Strips/restores window title-bar buttons while tiled and restores original window states on exit.
   - WinEvent hooks for foreground tracking, automatic retiling on window close, and pending-launch adoption.
+- **XFCE-Style Applications Menu (`apps`)**
+  - Categorized popup menu with nested submenus built from Start Menu `.lnk` folders, `System` built-ins, and `FOLDERID_AppsFolder` (so Store/MSIX apps like **Affinity** appear by friendly display name without raw `.exe` registry clutter).
+  - Sorted alphabetically by category and name.
+  - Cached 16×16 menu icons via `IShellItemImageFactory` (`SIIGBF_ICONONLY`) for `AppsFolder` items and `SHGetFileInfoW` (`SHGFI_ICON | SHGFI_SMALLICON`) for `.lnk`/built-in entries, cleaned up on exit.
 - **3-Zone Status Bar**
   - Configurable `left | center | right` item ordering, height, gap, and `strftime`-style `date_format`.
+  - **Apps (`apps`)**: Clickable button opening the categorized popup menu.
   - **Workspaces**: Clickable workspace indicators showing active and occupied states.
   - **Active Title**: Ellipsized foreground window title.
   - **Clock**: Live local time updated every second.
@@ -22,7 +27,8 @@ A lightweight, single-file C tiling window manager and status bar for Windows wi
   - **Volume (`volume`)**: Core Audio endpoint control with a click-toggled popup slider OSD, mouse-wheel 1% steps, and right-click preset menu (`100%`, `75%`, `50%`, `25%`, `Mute`).
   - **Power & Quit (`power`, `quit`)**: Power menu (`Lock Screen`, `Shutdown`, `Reboot`, `Sign Out`) and clean exit button.
 - **App Launcher & Hotkeys**
-  - Native popup launcher (`Alt+Space` via low-level keyboard hook or configured `launcher` hotkey) indexing `wt.exe`, built-ins, Start Menu `.lnk` shortcuts, and `App Paths` registry entries.
+  - Native popup launcher (`Alt+Space` via low-level keyboard hook or configured `launcher` hotkey) indexing built-ins, Start Menu `.lnk` shortcuts, and `FOLDERID_AppsFolder` entries.
+  - Direct-file check in `launch_target()` so paths/shortcuts containing spaces are not split on the first space.
   - Configurable hotkeys under `[keys]` plus custom `exec:` bindings under `[binds]`, with live reload (`reload`).
 - **Desktop & Lock Companion**
   - Native WIC wallpaper loader (`TranscodedWallpaper`) shown behind windows when `explorer.exe` isn't running.
@@ -37,7 +43,7 @@ Place `mini_tiler.ini` alongside `mini_tiler.exe` (UTF-8 or ANSI). Comments with
 height = 28
 gap = 5
 disk_drives = C, D
-order = workspaces, title, |, clock, |, disk, ip, battery, uptime, cpu, ram, volume, power, quit
+order = apps, workspaces, title, |, clock, |, disk, ip, battery, uptime, cpu, ram, volume, power, quit
 date_format = %a %d %b  %H:%M:%S
 
 [keys]
